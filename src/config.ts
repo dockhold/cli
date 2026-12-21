@@ -48,7 +48,7 @@ export function osHomeDir(): string {
 // The interactive commands fall back to os.homedir() when the OS has no record
 // of the user, so the CLI still works in a bare container. The bridge does
 // not fall back: for it, an unknown home means no config.
-function interactiveHomeDir(): string {
+export function interactiveHomeDir(): string {
   try {
     return osHomeDir();
   } catch {

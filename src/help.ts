@@ -31,7 +31,8 @@ Sign in. With no flag, opens your browser to finish sign-in.
     usage: `Usage: dockhold deploy [--name <name>] [--env KEY=VALUE ...] [--db]
 
 Deploy the current folder. The first deploy creates the app.
-  --name <name>       Name for a new app (default: the folder name)
+  --name <name>       Name for a new app (default: the folder name, or the
+                      project's for a build output folder such as dist)
   --env KEY=VALUE     Set an environment variable on a new app (repeatable)
   --db                Add a managed database to a new app
 `,

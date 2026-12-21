@@ -55,6 +55,15 @@ test("rebasePattern writes a subfolder's .gitignore line from the root", () => {
   assert.equal(rebasePattern("**/", "s"), "s/**/*/");
   assert.equal(rebasePattern("**", "s"), "s/**/*");
   assert.equal(rebasePattern("!**/", "s"), "!s/**/*/");
+  assert.equal(rebasePattern("/**", "s"), "s/**/*");
+  assert.equal(rebasePattern("**/**/", "s"), "s/**/*/");
+  // A final `**/` is the folders below that point, and a run of them is one.
+  assert.equal(rebasePattern("/a/**/", "s"), "s/a/**/*/");
+  assert.equal(rebasePattern("a/**/**/b", "s"), "s/a/**/b");
+  // "" is the folder the paths start from.
+  assert.equal(rebasePattern("cache", ""), "/**/cache");
+  assert.equal(rebasePattern("/build", ""), "/build");
+  assert.equal(rebasePattern("!a/b", ""), "!/a/b");
   // Negation stays in front.
   assert.equal(rebasePattern("!.gitignore", ".secrets"), "!.secrets/**/.gitignore");
   assert.equal(rebasePattern("!/keep", "web"), "!web/keep");

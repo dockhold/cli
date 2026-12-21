@@ -80,8 +80,16 @@ The CLI packs your project folder, with a few things always left out:
   `.env.local`, `.envrc`, `.envs/` (see below)
 - value files such as `prod.env`, `app.env.local` or a copy like `prod.env~`,
   unless `.dockholdignore` names them (see below)
-- anything your `.gitignore` files exclude, including one in a subfolder (as
-  git reads them)
+- anything your `.gitignore` files exclude, read the way git reads them: the one
+  in the folder you deploy, those in its subfolders, and those in the folders
+  above it, up to the top of the git repository, plus the repository's own
+  `.git/info/exclude`. The ignore file from your personal git settings is not
+  read, so repeat what you need from it in `.dockholdignore`
+
+If git leaves out the whole folder you deploy, as it does with a build output
+folder such as `dist`, the folder is still uploaded, because you asked for it.
+The rules still apply to what is inside it, except one that covers all of it,
+such as `dist/*`.
 
 You can add a `.dockholdignore` file (same format as `.gitignore`) to exclude
 more. It takes priority over every `.gitignore`, so a `!` line in it brings a
@@ -93,6 +101,32 @@ part (`!*`, `!*.env`, `!config/**`) does not bring one back, and neither does a
 `.gitignore` line. A name that starts with `.env` never comes back: rename the
 file if your app needs it. `deploy` tells you which env files it left out and
 which value files it uploads.
+
+## Deploying a build output folder
+
+You can build on your own computer and deploy the finished folder:
+
+```
+npm run build
+cd dist
+npx dockhold deploy
+```
+
+Build again and run `deploy` in the same folder to update the same app. Most
+build tools empty their output folder, so the link to the app is kept in the
+project instead, in `.dockhold/folders/`, one file per output folder. The
+project is the nearest folder above with a `package.json` or a git repository.
+To deploy the folder as a new app, delete its file there, and the `.dockhold`
+folder inside the output folder if there is one.
+
+A folder counts as build output when it is named `dist`, `build`, `out`,
+`output`, `public`, `_site`, `_build`, `.output` or `.next`, when it is inside
+one of those, or when git leaves it out. With a `package.json` of its own it
+must have both signs. Any other folder keeps its link inside it, in
+`.dockhold/app.json`.
+
+A new app is named after the folder, or after the project when the folder has
+one of the names above. Use `--name` to pick another.
 
 ## How your folder gets built
 
@@ -157,6 +191,17 @@ except `DOCKHOLD_REF`.
 Node.js 18.19 or newer.
 
 ## Changelog
+
+### 0.2.7
+
+- `dockhold deploy` applies the `.gitignore` files in the folders above the one
+  you deploy, up to the top of the git repository, and `.git/info/exclude`, as
+  git does. It names what they leave out. To upload one of those files, name it
+  with a `!` in `.dockholdignore`.
+- A rebuilt output folder such as `dist` keeps its app: the next `deploy`
+  updates it.
+- `dockhold deploy` packs before it creates an app, and stops when there is
+  nothing to upload.
 
 ### 0.2.0
 

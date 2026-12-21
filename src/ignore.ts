@@ -5,25 +5,30 @@
 //     enforced directly, BEFORE any ignore file is consulted, so a negation
 //     (`!.env`) can never sneak a secret file into the archive. There is no
 //     flag to include them.
-//  2. The `.gitignore` files, read the way git reads them: the one at the root,
-//     then one in any subfolder, whose patterns apply only inside that folder
-//     and win over the folders above it. Then `.dockholdignore` (same syntax,
-//     root only), added last so its patterns and negations WIN over them all.
+//  2. The `.gitignore` files, read the way git reads them: those in the folders
+//     above the root, up to the top of the git repository (see above.ts), the
+//     one at the root, then one in any subfolder. Each one's patterns apply only
+//     inside its folder and win over the folders above it. Then
+//     `.dockholdignore` (same syntax, root only), added last so its patterns
+//     and negations WIN over them all.
 //  3. Value files (`prod.env`, `app.env.local`, see isValueFile): left out
 //     even when the layers above keep them, unless a `.dockholdignore` line
 //     names the file (PackIgnore.bringsBack). No `.gitignore` line and no
 //     broad negation (`!*`, `!dist/**`) brings one back by accident.
+//
+// "The root" here is the folder being deployed.
 
 import type { Ignore } from "ignore";
 import { createRequire } from "node:module";
 import { lstatSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { RulesAbove } from "./above.js";
 
 // `ignore` ships a CJS `module.exports = fn` with an ESM-shaped .d.ts, which the
 // NodeNext resolver models as a namespace (its default import is not callable).
 // createRequire hands back the real callable factory the runtime exports.
-const ignore = createRequire(import.meta.url)("ignore") as (opts?: unknown) => Ignore;
+export const ignore = createRequire(import.meta.url)("ignore") as (opts?: unknown) => Ignore;
 
 // isEnvFile matches every name that starts with `.env`: `.env`, `.env.local`,
 // `.envrc` (direnv), `.env-prod`, and a folder of them such as `.envs`. Case is
@@ -73,15 +78,21 @@ export function toRel(p: string): string {
 }
 
 // A folder's view of the ignore files: `chain` holds the subfolder rules on its
-// own chain (each parent folder's `.gitignore` from the top down, then its own,
-// rebased to the root), and `matcher` the root `.gitignore`, that chain and
-// `.dockholdignore`, in that order. The last matching rule wins across files
-// exactly as it does within one, which is git's precedence. Adding one Ignore
-// to another copies references to its compiled rules, so each line is
-// compiled once however many folders reuse it.
+// own chain (each parent folder's `.gitignore` from the top down, then its own),
+// and `matcher` the rules above the root, the root `.gitignore`, that chain and
+// `.dockholdignore`, in that order. With rules above the root, every rule and
+// every path tested is written from the top of the repository (`prefix`), so
+// one matcher can weigh them all; otherwise they are written from the root. The
+// last matching rule wins across files exactly as it does within one, which is
+// git's precedence. Adding one Ignore to another copies references to its
+// compiled rules, so each line is compiled once however many folders reuse it.
+//
+// `local` is `matcher` without the rules above the root, to tell which paths
+// only those rules leave out.
 interface Scope {
   chain: Ignore;
   matcher: Ignore;
+  local: Ignore;
 }
 
 // PackIgnore answers "does the ignore-file layer exclude this path?" for the
@@ -101,14 +112,19 @@ interface Scope {
 // packDirectory throws `failure` once tar is done.
 export class PackIgnore {
   private readonly scopes = new Map<string, Scope>();
+  private readonly above: Ignore;
   private readonly root: Ignore;
   private readonly dockhold: Ignore;
   private readonly naming: Ignore;
+  private readonly prefix: string;
   private failed: Error | null = null;
 
-  constructor(root: string, dockhold: string, private readonly cwd: string) {
-    this.root = ignore().add(root);
-    this.dockhold = ignore().add(dockhold);
+  constructor(root: string, dockhold: string, private readonly cwd: string, above?: RulesAbove) {
+    const base = above?.base ?? "";
+    this.prefix = base === "" ? "" : `${base}/`;
+    this.above = ignore().add(above?.rules ?? []);
+    this.root = ignore().add(rebaseLines(root, base));
+    this.dockhold = ignore().add(rebaseLines(dockhold, base));
     this.naming = ignore().add(namingLines(dockhold));
     this.scopes.set("", this.scope(ignore()));
   }
@@ -128,7 +144,14 @@ export class PackIgnore {
   // ("!*/" after "*") keep the folder, as git does.
   ignores(rel: string, isDir: boolean): boolean {
     const scope = this.scopeFor(parentOf(rel));
-    return scope === null || scope.matcher.ignores(isDir ? rel + "/" : rel);
+    return scope === null || scope.matcher.ignores(this.prefix + (isDir ? rel + "/" : rel));
+  }
+
+  // onlyFromAbove is true for a path ignores() left out when no rule in the
+  // deployed folder does.
+  onlyFromAbove(rel: string, isDir: boolean): boolean {
+    const local = this.scopeFor(parentOf(rel))?.local;
+    return local !== undefined && !local.ignores(this.prefix + (isDir ? rel + "/" : rel));
   }
 
   // enter reads `<dir>/.gitignore`, if there is one, so its rules apply to
@@ -144,10 +167,7 @@ export class PackIgnore {
       this.fail(`could not read ${dir}/.gitignore: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
-    const own = (raw ?? "")
-      .split(/\r?\n/)
-      .map((line) => rebasePattern(line, dir))
-      .filter((p): p is string => p !== null);
+    const own = rebaseLines(raw ?? "", this.prefix + dir);
     this.scopes.set(dir, own.length === 0 ? parent : this.scope(ignore().add(parent.chain).add(own)));
     return true;
   }
@@ -164,7 +184,8 @@ export class PackIgnore {
   }
 
   private scope(chain: Ignore): Scope {
-    return { chain, matcher: ignore().add(this.root).add(chain).add(this.dockhold) };
+    const local = ignore().add(this.root).add(chain).add(this.dockhold);
+    return { chain, matcher: ignore().add(this.above).add(local), local };
   }
 
   // bringsBack is true when `.dockholdignore` brings the file rel back with a
@@ -202,7 +223,7 @@ function parentOf(rel: string): string {
 // not follow a linked `.gitignore` in the work tree and applies no rules from
 // it. Any other error is thrown, so a file we fail to read never silently
 // lets through what it excludes.
-function readGitignore(path: string): string | null {
+export function readGitignore(path: string): string | null {
   let isFile: boolean;
   try {
     isFile = lstatSync(path).isFile();
@@ -221,20 +242,28 @@ function isAbsent(e: unknown): boolean {
 // loadIgnore reads the root `.gitignore` and `.dockholdignore`. An absent file
 // adds nothing; any other read error is thrown. `.dockholdignore` is ours, not
 // git's, so a link to it is followed. Subfolder `.gitignore` files are added by
-// PackIgnore.enter.
-export async function loadIgnore(cwd: string): Promise<PackIgnore> {
+// PackIgnore.enter, and those in the folders above come in as `above`.
+export async function loadIgnore(cwd: string, above?: RulesAbove): Promise<PackIgnore> {
   const root = readGitignore(join(cwd, ".gitignore")) ?? "";
   let dockhold = "";
   try {
-    dockhold = await readFile(join(cwd, ".dockholdignore"), "utf8");
+    dockhold = (await readFile(join(cwd, ".dockholdignore"), "utf8")).replace(/^\uFEFF/, "");
   } catch (e) {
     if (!isAbsent(e)) throw e;
   }
-  return new PackIgnore(root, dockhold, cwd);
+  return new PackIgnore(root, dockhold, cwd, above);
+}
+
+// rebaseLines runs rebasePattern over the text of an ignore file in dir.
+export function rebaseLines(text: string, dir: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => rebasePattern(line, dir))
+    .filter((p): p is string => p !== null);
 }
 
 // rebasePattern turns one line of `<dir>/.gitignore` into the same rule written
-// from the root, or null for a blank line or a comment. Git's rules: a pattern
+// from the folder dir is a path from ("" is that folder itself), or null for a blank line or a comment. Git's rules: a pattern
 // with a slash at the start or in the middle is relative to the file's folder
 // (`/build`, `a/b` -> `dir/build`, `dir/a/b`); one without (a trailing slash
 // does not count) matches at any depth below it (`cache` -> `dir/**/cache`).
@@ -250,14 +279,19 @@ export function rebasePattern(line: string, dir: string): string | null {
     negate = "!";
     body = body.slice(1);
   }
+  // A run of `**/` says no more than one.
+  body = body.replace(/(^|\/)\*\*\/(?:\*\*\/)+/g, "$1**/");
   let trimmed = body.endsWith("/") ? body.slice(0, -1) : body;
   if (trimmed === "") return null;
-  // With no other slash, git reads `**` as `*`. Written out as `dir/**/**/`,
-  // the ignore package would also match dir itself and drop all of it.
-  if (trimmed === "**") {
+  // `**` alone, with or without a slash in front, is everything below the
+  // folder, which is what `*` says. The ignore package reads `/**` as one level
+  // only, and `dir/**/` as dir itself too.
+  if (/^\/?\*\*$/.test(trimmed)) {
+    body = body.endsWith("/") ? "*/" : "*";
     trimmed = "*";
-    body = body.replace("**", "*");
   }
+  // A final `**/` is every folder below that point, not that folder itself.
+  body = body.replace(/\/\*\*\/$/, "/**/*/");
   const prefix = escapeDir(dir);
   if (body.startsWith("/")) return `${negate}${prefix}${body}`;
   if (trimmed.includes("/")) return `${negate}${prefix}/${body}`;
@@ -269,6 +303,6 @@ export function rebasePattern(line: string, dir: string): string | null {
 // the folder's own `.gitignore` would never apply. Unescaped it is still exact:
 // a folder's rules are only tested against paths inside that folder (see
 // PackIgnore), where the only name in that place is the folder's own.
-function escapeDir(dir: string): string {
+export function escapeDir(dir: string): string {
   return dir.replace(/[\\*[\] ]/g, "\\$&").replace(/^[!#]/, "\\$&");
 }
