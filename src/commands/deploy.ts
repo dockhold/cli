@@ -1,11 +1,14 @@
 // `dockhold deploy`: the whole push flow:
 //   resolve/create app -> pack -> presign -> upload -> complete -> poll to done.
 
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { readFile, rm } from "node:fs/promises";
 import { loadToken } from "../config.js";
-import { readState, writeState, ensureGitignoreEntry } from "../state.js";
-import { packDirectory, type EnvFiles, type PackResult } from "../pack.js";
+import { rulesAbove, type RulesAbove } from "../above.js";
+import { outputFolder, type OutputFolder } from "../project.js";
+import { isOutputName } from "../repo.js";
+import { outputLinkPath, readLink, writeLink, type AppState, type Link } from "../state.js";
+import { NothingToUpload, packDirectory, type EnvFiles, type PackResult } from "../pack.js";
 import {
   DETECTING_STACK_MESSAGE,
   hasOwnBuildFile,
@@ -41,58 +44,82 @@ export async function deploy(args: string[]): Promise<number> {
     return 1;
   }
 
-  // 1. Existing app in this folder, or create a new one.
-  let state = await readState(cwd);
-  if (!state) {
-    const named = await resolveName(cwd, args);
-    if (named.error) {
-      err(named.error);
-      return 1;
-    }
-    let namespace: string;
-    try {
-      namespace = await createApp(token, {
-        name: named.value!,
-        envVars: envFlags(args),
-        withDatabase: hasFlag(args, "--db"),
-      });
-    } catch (e) {
-      err(describe(e, "Could not create the app."));
-      return 1;
-    }
-    state = { namespace, name: named.value!, created_at: new Date().toISOString() };
-    await writeState(cwd, state);
-    await ensureGitignoreEntry(cwd);
-    info(`Created app "${state.name}".`);
+  // 1. What this folder is: the ignore rules from outside it, the project that
+  //    builds it, and the app it is linked to. Then pack it. All of this comes
+  //    before an app is created, so a problem here leaves nothing behind.
+  let output: OutputFolder | null;
+  let link: Link | null;
+  let above: RulesAbove;
+  try {
+    above = rulesAbove(cwd);
+    output = outputFolder(cwd, above);
+    link = await readLink(cwd, output);
+  } catch (e) {
+    err(describe(e, "Could not read this folder's settings."));
+    return 1;
   }
-  const namespace = state.namespace;
-
-  // 2. Pack the project.
+  const named = link ? {} : await resolveName(cwd, args, output);
+  if (named.error) {
+    err(named.error);
+    return 1;
+  }
   info("Packing your project.");
+  if (above.leavesOutFolder) info(FOLDER_LEFT_OUT_BY_GIT);
   let pack: PackResult;
   try {
-    pack = await packDirectory(cwd);
+    pack = await packDirectory(cwd, above);
   } catch (e) {
-    err(describe(e, "Could not read your project files."));
+    err(e instanceof NothingToUpload ? e.message : describe(e, "Could not read your project files."));
     return 1;
   }
 
+  let namespace: string;
   try {
+    const leftOut = leftOutNotice(pack.leftOutFromAbove);
+    if (leftOut) info(leftOut);
     const notice = envNotice(pack.env);
     if (notice) info(notice);
 
+    // 2. The linked app, or a new one.
+    if (link) {
+      namespace = link.state.namespace;
+      const where = output ? `, linked in ${printable(relative(cwd, link.file))}` : "";
+      info(`Updating app "${printable(link.state.name ?? namespace)}"${where}.`);
+      // An older version may have left the link of a build output folder inside
+      // it, where the next build deletes it.
+      if (output && link.file !== outputLinkPath(output)) await saveLink(cwd, output, link.state);
+    } else {
+      try {
+        namespace = await createApp(token, {
+          name: named.value!,
+          envVars: envFlags(args),
+          withDatabase: hasFlag(args, "--db"),
+        });
+      } catch (e) {
+        err(describe(e, "Could not create the app."));
+        return 1;
+      }
+      info(`Created app "${named.value!}".`);
+      const file = await saveLink(cwd, output, { namespace, name: named.value!, created_at: new Date().toISOString() });
+      if (file && output && file === outputLinkPath(output)) {
+        info(`This folder is build output. Its link to the app is saved in ${printable(relative(cwd, file))}.`);
+      } else if (file && (output || isOutputName(basename(cwd)))) {
+        info(LINK_INSIDE_OUTPUT);
+      }
+    }
+
     // 3. Presign. The response carries the size cap, so refuse over-size here,
     //    before uploading a single byte.
-    let link;
+    let upload;
     try {
-      link = await presign(token, namespace, pack.sha256);
+      upload = await presign(token, namespace, pack.sha256);
     } catch (e) {
       err(describe(e, "Could not prepare the upload."));
       return 1;
     }
-    if (link.maxBytes > 0 && pack.sizeBytes > link.maxBytes) {
+    if (upload.maxBytes > 0 && pack.sizeBytes > upload.maxBytes) {
       err(
-        `Your upload is over ${mb(link.maxBytes)} MB. Exclude build artifacts and dependency folders, then try again.`,
+        `Your upload is over ${mb(upload.maxBytes)} MB. Exclude build artifacts and dependency folders, then try again.`,
       );
       return 1;
     }
@@ -105,17 +132,17 @@ export async function deploy(args: string[]): Promise<number> {
     // is not a refusal, so let the deploy run and let the build answer,
     // exactly as it did before.
     if (!(await hasOwnBuildFile(cwd))) {
-      if (refusesWithoutBuildFile(link)) {
+      if (refusesWithoutBuildFile(upload)) {
         err(NO_DOCKERFILE_MESSAGE);
         return 1;
       }
-      if (link.autoBuildStacks === true) info(DETECTING_STACK_MESSAGE);
+      if (upload.autoBuildStacks === true) info(DETECTING_STACK_MESSAGE);
     }
 
     // 4. Upload straight to the presigned URL, then confirm. Re-push once on
     //    the "incomplete" answer (a torn PUT leaves nothing behind).
     info("Uploading.");
-    const pushed = await uploadAndConfirm(token, namespace, pack, link.uploadUrl);
+    const pushed = await uploadAndConfirm(token, namespace, pack, upload.uploadUrl);
     if (!pushed.ok) {
       err(pushed.message);
       return 1;
@@ -140,6 +167,40 @@ export async function deploy(args: string[]): Promise<number> {
   return 0;
 }
 
+// Printed when an output folder has no project above it to keep its link, or
+// one that cannot be written to.
+const LINK_INSIDE_OUTPUT =
+  "The link to this app is saved inside this folder, in .dockhold/app.json. If a new build empties the folder, " +
+  "put that file back before you deploy again, or the next deploy creates another app.";
+
+// Printed when git leaves the whole deployed folder out, so the person knows
+// that rule does not decide what is uploaded.
+const FOLDER_LEFT_OUT_BY_GIT =
+  "Git leaves this whole folder out. It is uploaded because you are deploying it; " +
+  "rules for single files, such as *.log, still apply.";
+
+// leftOutNotice names what only a rule from outside the folder left out, with
+// the way back, because the person may not have that file in mind.
+export function leftOutNotice(paths: string[]): string | null {
+  if (paths.length === 0) return null;
+  return (
+    `Left out by a .gitignore above this folder or by .git/info/exclude: ${listPaths(paths, NOTICE_PATHS)}.\n` +
+    "To upload one, add its path with a ! in front to .dockholdignore."
+  );
+}
+
+// saveLink records the app and returns the file it is in, or null, with a
+// warning, when no file could be written. The deploy goes on: the app exists,
+// and the person needs its id to reach it again.
+async function saveLink(cwd: string, output: OutputFolder | null, state: AppState): Promise<string | null> {
+  try {
+    return await writeLink(cwd, output, state);
+  } catch (e) {
+    err(`${describe(e, "Could not save the link to this app.")}\nThe next deploy here would create another app. This one's id is ${state.namespace}.`);
+    return null;
+  }
+}
+
 // failureMessage is what a failed deploy prints: the server's reason when it
 // gave one, then where to look next. The hint matters most when an AI tool is
 // driving the CLI: it turns a dead end into the next command to run.
@@ -148,9 +209,9 @@ export function failureMessage(serverMessage?: string): string {
   return `\nThe deploy failed.${reason}\nRun "npx dockhold logs --type build" to see why.`;
 }
 
-// ENV_NOTICE_NAMES caps how many `.env*` paths the env notice lists. Value
-// files are always listed in full: one may be a source file the build needs.
-const ENV_NOTICE_NAMES = 5;
+// NOTICE_PATHS caps how many paths a notice lists. Value files are always
+// listed in full: one may be a source file the build needs.
+const NOTICE_PATHS = 5;
 
 // UNPRINTABLE matches control, invisible and text-direction characters, shown
 // as "?" so a file name in a cloned repo cannot send escape codes to the
@@ -164,7 +225,7 @@ const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e
 export function envNotice(env: EnvFiles): string | null {
   const lines: string[] = [];
   if (env.envNames.length > 0) {
-    lines.push(`Left out environment files: ${listPaths(env.envNames, ENV_NOTICE_NAMES)}.`);
+    lines.push(`Left out environment files: ${listPaths(env.envNames, NOTICE_PATHS)}.`);
     lines.push("A name that starts with .env is never uploaded. If your app needs one of these files, rename it.");
   }
   if (env.valueFiles.length > 0) {
@@ -207,9 +268,10 @@ interface ResolvedName {
 }
 
 // resolveName picks the app name: --name, then dockhold.json "name", then the
-// sanitized folder name. It fails (rather than prompting) when nothing is
+// sanitized folder name, or the project's folder name for an output folder such
+// as `dist`. It fails (rather than prompting) when nothing is
 // derivable, because interactivity breaks AI-tool usage.
-async function resolveName(cwd: string, args: string[]): Promise<ResolvedName> {
+async function resolveName(cwd: string, args: string[], output: OutputFolder | null): Promise<ResolvedName> {
   const explicit = flagValue(args, "--name");
   if (explicit) {
     const e = validateAppName(explicit);
@@ -220,7 +282,7 @@ async function resolveName(cwd: string, args: string[]): Promise<ResolvedName> {
     const e = validateAppName(fromJson);
     return e ? { error: e } : { value: fromJson };
   }
-  const fromDir = sanitizeAppName(basename(cwd));
+  const fromDir = sanitizeAppName(basename(output?.appName ?? cwd));
   if (!fromDir) {
     return { error: "Could not turn this folder name into an app name. Pass one with --name <name>." };
   }

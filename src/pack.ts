@@ -1,6 +1,7 @@
 // Packs the working directory into a gzipped archive for upload, applying the
-// exclusion rules (see ignore.ts, including `.gitignore` files in subfolders), and returns the archive path, its sha256 (computed
-// locally, then handed to the server for the presign + verify), and its size.
+// exclusion rules (see ignore.ts and above.ts), and returns the archive path,
+// its sha256 (computed locally, then handed to the server for the presign +
+// verify), and its size.
 //
 // The archive is written to a temp file, not held in memory: a project can be
 // hundreds of MB (the default cap is 500 MB), and the file is streamed for both
@@ -15,6 +16,7 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { rulesAbove, type RulesAbove } from "./above.js";
 import { isEnvFile, isHardExcluded, isValueFile, loadIgnore, toRel } from "./ignore.js";
 
 // EnvFiles lists, by path from the project root and sorted, the env files the
@@ -31,10 +33,27 @@ export interface PackResult {
   sha256: string;
   sizeBytes: number;
   env: EnvFiles;
+  // Paths only a rule from outside the folder left out (see above.ts), sorted;
+  // a folder ends with `/`.
+  leftOutFromAbove: string[];
 }
 
-export async function packDirectory(cwd: string): Promise<PackResult> {
-  const ig = await loadIgnore(cwd);
+// NothingToUpload is thrown when no file is left to pack. Its message is
+// written for the person deploying.
+export class NothingToUpload extends Error {
+  constructor() {
+    super(
+      "There is nothing to upload. This folder is empty, or your ignore files leave out everything in it.\n" +
+        "A .gitignore in a folder above counts too, up to the top of the git repository.\n" +
+        "To upload a file they leave out, add its path with a ! in front to .dockholdignore.",
+    );
+  }
+}
+
+export async function packDirectory(cwd: string, above: RulesAbove = rulesAbove(cwd)): Promise<PackResult> {
+  const ig = await loadIgnore(cwd, above);
+  const leftOutFromAbove: string[] = [];
+  let files = 0;
   const env: EnvFiles = { envNames: [], valueFiles: [], valueFilesUploaded: [] };
 
   // keep decides one tar entry: true packs it, false leaves it out.
@@ -49,13 +68,17 @@ export async function packDirectory(cwd: string): Promise<PackResult> {
     if (isHardExcluded(rel)) return false;
     const isDir = isDirectoryEntry(entry);
     const valueFile = !isDir && isValueFile(base);
-    if (ig.ignores(rel, isDir) || (valueFile && !ig.bringsBack(rel))) {
+    const ignored = ig.ignores(rel, isDir);
+    if (ignored || (valueFile && !ig.bringsBack(rel))) {
       if (valueFile) env.valueFiles.push(rel);
+      else if (ig.onlyFromAbove(rel, isDir)) leftOutFromAbove.push(isDir ? `${rel}/` : rel);
       return false;
     }
     if (valueFile) env.valueFilesUploaded.push(rel);
     // A kept folder's own `.gitignore` applies to what tar finds inside it.
-    return !isDir || ig.enter(rel);
+    if (isDir) return ig.enter(rel);
+    files++;
+    return true;
   };
 
   const workDir = await mkdtemp(join(tmpdir(), "dockhold-"));
@@ -85,15 +108,16 @@ export async function packDirectory(cwd: string): Promise<PackResult> {
   );
   // A problem inside the filter is recorded, not thrown (see PackIgnore): the
   // archive may be missing a folder, so it is never handed back.
-  if (ig.failure) {
+  const failure = ig.failure ?? (files === 0 ? new NothingToUpload() : null);
+  if (failure) {
     await rm(workDir, { recursive: true, force: true });
-    throw ig.failure;
+    throw failure;
   }
 
   const sha256 = await hashFile(archivePath);
   const sizeBytes = (await stat(archivePath)).size;
-  for (const list of Object.values(env)) list.sort();
-  return { archivePath, sha256, sizeBytes, env };
+  for (const list of [...Object.values(env), leftOutFromAbove]) list.sort();
+  return { archivePath, sha256, sizeBytes, env, leftOutFromAbove };
 }
 
 // tar's create filter passes an fs.Stats for a real file/dir; narrow to the
