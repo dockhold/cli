@@ -1,6 +1,6 @@
 {
   "name": "dockhold",
-  "version": "0.2.7",
+  "version": "0.3.0",
   "mcpName": "eu.dockhold/dockhold",
   "description": "Deploy an app to Dockhold from your computer or your AI tool. No GitHub, no Docker.",
   "repository": {
@@ -20,7 +20,7 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=18.19"
+    "node": ">=22"
   },
   "scripts": {
     "build": "tsc",
@@ -42,7 +42,7 @@
   "private": false,
   "dependencies": {
     "ignore": "^5.3.2",
-    "tar": "^7.4.3"
+    "tar": "^8.1.12"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

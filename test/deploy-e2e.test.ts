@@ -198,3 +198,16 @@ test("a deploy that cannot start creates no app", { skip }, async () => {
     await rm(work, { recursive: true, force: true });
   }
 });
+
+test("a command that stops halfway says so and fails", { skip }, async () => {
+  // A request that never answers and holds nothing open: Node runs out of work.
+  const stall = "data:text/javascript,globalThis.fetch=()=>new Promise(()=>{})";
+  const child = spawn(process.execPath, ["--import", stall, entry, "list"], {
+    env: { ...process.env, DOCKHOLD_API_URL: "http://127.0.0.1:9", DOCKHOLD_TOKEN: "dh_mcp_test_" + "t".repeat(28) },
+  });
+  let stderr = "";
+  child.stderr.on("data", (d) => (stderr += d));
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  assert.equal(code, 1);
+  assert.match(stderr, /stopped before it was done/);
+});

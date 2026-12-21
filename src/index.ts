@@ -5,7 +5,8 @@ import { logs } from "./commands/logs.js";
 import { list } from "./commands/list.js";
 import { open } from "./commands/open.js";
 import { mcp } from "./commands/mcp.js";
-import { info } from "./output.js";
+import { err, info } from "./output.js";
+import { oldNodeNotice } from "./nodeversion.js";
 import { guardArgs } from "./help.js";
 
 const HELP = `dockhold: put your app online from your computer
@@ -54,6 +55,17 @@ async function main(): Promise<number> {
       return 2;
   }
 }
+
+const notice = oldNodeNotice(process.versions.node);
+if (notice) err(notice);
+
+// Every command ends in process.exit below, which skips this event. It fires
+// only when the work stopped without finishing, and that must not look like
+// success.
+process.on("beforeExit", () => {
+  err("Dockhold stopped before it was done. Try again; if it keeps happening, please report it: https://github.com/dockhold/cli/issues");
+  process.exit(1);
+});
 
 main()
   .then((code) => process.exit(code))

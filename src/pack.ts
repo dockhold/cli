@@ -10,7 +10,6 @@
 // is unguessable (a fixed name in the shared temp dir invites pre-creation).
 // The caller removes the whole directory when done.
 
-import { create } from "tar";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
@@ -77,35 +76,31 @@ export async function packDirectory(cwd: string, above: RulesAbove = rulesAbove(
     if (valueFile) env.valueFilesUploaded.push(rel);
     // A kept folder's own `.gitignore` applies to what tar finds inside it.
     if (isDir) return ig.enter(rel);
-    files++;
+    if (isPackable(entry)) files++;
     return true;
   };
 
   const workDir = await mkdtemp(join(tmpdir(), "dockhold-"));
   const archivePath = join(workDir, "source.tgz");
 
-  await create(
-    {
-      gzip: true,
-      file: archivePath,
-      cwd,
-      portable: true, // stable mode/mtime → the same tree hashes the same
-      // Returning false prunes an entry; for a directory tar also skips
-      // descending into it, so excluding node_modules is cheap. The filter
-      // runs inside tar's callbacks, where a throw would crash the process, so
-      // any throw (the ignore package refuses some patterns) is recorded and
-      // the entry left out.
-      filter: (path: string, entry: unknown) => {
-        try {
-          return keep(path, entry);
-        } catch (e) {
-          ig.fail(`${toRel(path)}: ${e instanceof Error ? e.message : String(e)}`);
-          return false;
-        }
-      },
-    },
-    ["."],
-  );
+  // Returning false prunes an entry; for a directory tar also skips descending
+  // into it, so excluding node_modules is cheap. Any throw (the ignore package
+  // refuses some patterns) is recorded and the entry left out, so the message
+  // can name the file.
+  const filter = (path: string, entry: unknown): boolean => {
+    try {
+      return keep(path, entry);
+    } catch (e) {
+      ig.fail(`${toRel(path)}: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  };
+  try {
+    await writeArchive(cwd, archivePath, ["."], filter);
+  } catch (e) {
+    await rm(workDir, { recursive: true, force: true });
+    throw e;
+  }
   // A problem inside the filter is recorded, not thrown (see PackIgnore): the
   // archive may be missing a folder, so it is never handed back.
   const failure = ig.failure ?? (files === 0 ? new NothingToUpload() : null);
@@ -120,10 +115,53 @@ export async function packDirectory(cwd: string, above: RulesAbove = rulesAbove(
   return { archivePath, sha256, sizeBytes, env, leftOutFromAbove };
 }
 
+// writeArchive writes the paths into a gzipped archive. It throws when one of
+// them could not be read: tar only warns about a file that is gone by the time
+// it gets there, and an upload must never miss a file without a word. Sockets,
+// pipes and devices are left out on purpose: they hold nothing to upload.
+//
+// tar is loaded here, not at the top, so that the commands that pack nothing
+// (`dockhold mcp` above all) never depend on it.
+export async function writeArchive(
+  cwd: string,
+  file: string,
+  paths: string[],
+  filter: (path: string, entry: unknown) => boolean,
+): Promise<void> {
+  const { create } = await import("tar");
+  let problem: string | null = null;
+  await create(
+    {
+      gzip: true,
+      file,
+      cwd,
+      portable: true, // stable mode/mtime → the same tree hashes the same
+      filter,
+      onwarn: (code: string, message: string | Error, data?: unknown) => {
+        if (code !== "TAR_ENTRY_ERROR") return;
+        const path = (data as { path?: unknown } | undefined)?.path;
+        const text = message instanceof Error ? message.message : message;
+        problem ??= typeof path === "string" ? `${path}: ${text}` : text;
+      },
+    },
+    paths,
+  );
+  if (problem !== null) throw new Error(`A file could not be read while packing: ${problem}`);
+}
+
 // tar's create filter passes an fs.Stats for a real file/dir; narrow to the
-// isDirectory() we need without depending on tar's exported entry types.
+// checks we need without depending on tar's exported entry types.
 function isDirectoryEntry(entry: unknown): boolean {
-  const fn = (entry as { isDirectory?: unknown } | null)?.isDirectory;
+  return entryIs(entry, "isDirectory");
+}
+
+// isPackable: a file or a link, not a socket, pipe or device (tar skips those).
+function isPackable(entry: unknown): boolean {
+  return entryIs(entry, "isFile") || entryIs(entry, "isSymbolicLink");
+}
+
+function entryIs(entry: unknown, kind: "isDirectory" | "isFile" | "isSymbolicLink"): boolean {
+  const fn = (entry as Record<string, unknown> | null)?.[kind];
   return typeof fn === "function" && (fn as () => boolean).call(entry);
 }
 

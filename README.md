@@ -188,9 +188,18 @@ except `DOCKHOLD_REF`.
 
 ## Requirements
 
-Node.js 18.19 or newer.
+Node.js 22 or newer. On an older version the CLI prints a warning and carries on,
+but we no longer test it there.
 
 ## Changelog
+
+### 0.3.0
+
+- Needs Node.js 22 or newer. Node.js 18 and 20 no longer get security updates.
+  On those the CLI prints a warning and carries on.
+- Fixed: `dockhold deploy` could stop without a message when the project had
+  hard links (two names for one file).
+- Updated `tar` to version 8, which clears the `npm audit` warning.
 
 ### 0.2.7
 
