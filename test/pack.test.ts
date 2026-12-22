@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, stat, symlink, writeFile, rm } from "node:fs/promises";
+import { chmod, link, mkdtemp, mkdir, stat, symlink, writeFile, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { list } from "tar";
-import { packDirectory, type EnvFiles } from "../src/pack.js";
+import { NothingToUpload, packDirectory, writeArchive, type EnvFiles } from "../src/pack.js";
 import { envNotice } from "../src/commands/deploy.js";
 
 async function fixture(): Promise<string> {
@@ -477,5 +479,68 @@ test("the line the env notice suggests brings the value file back", async () => 
     assert.ok(second.names.includes("index.html"), "control: the folder is packed");
     assert.ok(second.names.includes(path), `${line} brings ${path} back`);
     assert.deepEqual(second.env.valueFilesUploaded, [path]);
+  }
+});
+
+test("a project with hard links packs to the end, with every file in it", async () => {
+  // Late tar 7.5 releases failed on some of these: the pack either crashed or
+  // never finished, and then the CLI ended without a word.
+  for (const count of [5, 8, 9, 10, 11, 12, 20]) {
+    const dir = await mkdtemp(join(tmpdir(), "dockhold-pack-"));
+    try {
+      const names = Array.from({ length: count }, (_, i) => `f${String(i + 1).padStart(2, "0")}`);
+      for (const name of names) await writeFile(join(dir, name), name);
+      await link(join(dir, names[count - 1]!), join(dir, "hard"));
+      await mkdir(join(dir, "empty"));
+      const result = await packDirectory(dir);
+      assert.deepEqual((await entriesOf(result.archivePath)).sort(), ["", "empty", ...names, "hard"].sort(), `${count} files`);
+      await rm(dirname(result.archivePath), { recursive: true, force: true });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a file that is gone when tar gets to it is an error, not a gap in the upload", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dockhold-pack-"));
+  try {
+    await writeFile(join(dir, "a"), "a");
+    const out = join(dir, "out.tgz");
+    await writeArchive(dir, out, ["a"], () => true); // control: the file that is there packs
+    assert.deepEqual(await entriesOf(out), ["a"]);
+    await assert.rejects(writeArchive(dir, out, ["a", "gone"], () => true), /could not be read while packing: .*gone/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a file that changes while tar packs it is an error that names the file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dockhold-pack-"));
+  try {
+    await writeFile(join(dir, "a"), "a");
+    // The filter runs between tar's look at the file and its read.
+    const replace = (path: string): boolean => {
+      rmSync(join(dir, path));
+      writeFileSync(join(dir, `${path}-other`), "x");
+      writeFileSync(join(dir, path), "another file");
+      return true;
+    };
+    await assert.rejects(writeArchive(dir, join(dir, "out.tgz"), ["a"], replace), /while packing: .*\ba: /);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a pipe is left out, and does not count as something to upload", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dockhold-pack-"));
+  try {
+    execFileSync("mkfifo", [join(dir, "pipe")]);
+    await assert.rejects(packDirectory(dir), NothingToUpload);
+    await writeFile(join(dir, "a"), "a");
+    const result = await packDirectory(dir);
+    assert.deepEqual((await entriesOf(result.archivePath)).sort(), ["", "a"]);
+    await rm(dirname(result.archivePath), { recursive: true, force: true });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
