@@ -1,6 +1,6 @@
 {
   "name": "dockhold",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "mcpName": "eu.dockhold/dockhold",
   "description": "Deploy an app to Dockhold from your computer or your AI tool. No GitHub, no Docker.",
   "repository": {
