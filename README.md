@@ -193,6 +193,11 @@ but we no longer test it there.
 
 ## Changelog
 
+### 0.3.1
+
+- Fixed: on Windows, `dockhold login` opened a cut-off link in the browser, so
+  the sign-in could not finish.
+
 ### 0.3.0
 
 - Needs Node.js 22 or newer. Node.js 18 and 20 no longer get security updates.
